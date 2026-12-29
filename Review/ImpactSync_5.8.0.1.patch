@@ -1,0 +1,618 @@
+diff --git a/src/OStimGTA.cpp b/src/OStimGTA.cpp
+index e950714..8dfcc9c 100644
+--- a/src/OStimGTA.cpp
++++ b/src/OStimGTA.cpp
+@@ -1200,6 +1200,8 @@ static ThreadCallbacks makeThreadCallbacks() {
+         }
+     };
+ 
++    cb.impactClip = [](const std::string& stem) { return g_animCache.get(stem); };
++    cb.impactClock = [](Ped p) { return g_skelMgr.impactPhase(p); };
+     cb.onSetPlaybackSpeed = [](float playbackSpeed) {
+         g_skelMgr.setAllActorsSpeed(playbackSpeed);
+     };
+diff --git a/src/config.h b/src/config.h
+index 6d40b3a..c7c0be6 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -146,6 +146,10 @@ struct OStimConfig {
+     float       sfxVolume         = 1.0f;   // 0.0 .. 1.0
+     float       moanIntervalScale = 1.0f;   // 0.3 .. 3.0
+     bool        enableStrokeFoley = true;
++    bool impactSync = true;
++    bool impactIntercourseOnly = true;
++    float impactOffsetMs = 0;
++    float thrustMinGapMs = 160;
+     std::string voicePackFemale   = "default";  // "default", "random", or folder under sounds/voices
+     std::string voicePackMale     = "default";  // "default", "random", or folder under sounds/voices
+ 
+@@ -302,6 +306,10 @@ struct OStimConfig {
+         sfxVolume                   = def.sfxVolume;
+         moanIntervalScale           = def.moanIntervalScale;
+         enableStrokeFoley           = def.enableStrokeFoley;
++        impactIntercourseOnly = def.impactIntercourseOnly;
++        impactSync = def.impactSync;
++        impactOffsetMs = def.impactOffsetMs;
++        thrustMinGapMs = def.thrustMinGapMs;
+         voicePackFemale             = def.voicePackFemale;
+         voicePackMale               = def.voicePackMale;
+ 
+@@ -827,6 +835,14 @@ struct OStimConfig {
+                 else if (key == "MALEVOICEVOLUME")   maleVoiceVolume   = parseFloat(val, maleVoiceVolume, 0.0f, 1.0f);
+                 else if (key == "SFXVOLUME")         sfxVolume         = parseFloat(val, sfxVolume, 0.0f, 1.0f);
+                 else if (key == "MOANINTERVALSCALE") moanIntervalScale = parseFloat(val, moanIntervalScale, 0.3f, 3.0f);
++                else if (key == "IMPACTINTERCOURSEONLY")
++                    impactIntercourseOnly = parseBool(val, impactIntercourseOnly);
++                else if (key == "IMPACTSYNC")
++                    impactSync = parseBool(val, impactSync);
++                else if (key == "THRUSTMINGAPMS")
++                    thrustMinGapMs = parseFloat(val, thrustMinGapMs, 0.f, 350.f);
++                else if (key == "IMPACTOFFSETMS")
++                    impactOffsetMs = parseFloat(val, impactOffsetMs, -250.f, 250.f);
+                 else if (key == "ENABLESTROKEFOLEY") enableStrokeFoley = parseBool(val, enableStrokeFoley);
+                 else if (key == "VOICEPACKFEMALE")   voicePackFemale   = val.empty() ? "default" : val;
+                 else if (key == "VOICEPACKMALE")     voicePackMale     = val.empty() ? "default" : val;
+@@ -1070,6 +1086,10 @@ struct OStimConfig {
+         f << "sfxVolume=" << fbuf << "\n";
+         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(moanIntervalScale, 0.3f, 3.0f));
+         f << "moanIntervalScale=" << fbuf << "\n";
++        f << "impactIntercourseOnly=" << bstr(impactIntercourseOnly) << "\n";
++        f << "impactSync=" << bstr(impactSync) << "\n";
++        f << "thrustMinGapMs=" << int(thrustMinGapMs) << "\n";
++        f << "impactOffsetMs=" << int(impactOffsetMs) << "\n";
+         f << "enableStrokeFoley=" << bstr(enableStrokeFoley) << "\n";
+         f << "voicePackFemale=" << (voicePackFemale.empty() ? "default" : voicePackFemale) << "\n";
+         f << "voicePackMale="   << (voicePackMale.empty()   ? "default" : voicePackMale)   << "\n\n";
+diff --git a/src/impact_sync.h b/src/impact_sync.h
+new file mode 100644
+index 0000000..a52ed35
+--- /dev/null
++++ b/src/impact_sync.h
+@@ -0,0 +1,48 @@
++// Impact timing for OStimGTA 5.8.0.1. GPL-3.0.
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <vector>
++namespace ostim::impact {
++inline float wrap(float x, float d) { return x - d * std::floor(x / d); }
++struct Track {
++    std::vector<float> times;
++    void add(float t, float d, bool loop) {
++        if (!std::isfinite(t) || t < 0 || t > d + .002f) return;
++        t = loop ? wrap(t, d) : std::min(d, t);
++        for (float x : times) {
++            float gap = std::fabs(t - x);
++            if (gap < .065f || (loop && d - gap < .065f)) return;
++        }
++        times.push_back(t);
++    }
++    // (previous, current] includes the seam once. Collapse missed hits to one per tick.
++    bool crossed(float prev, float now, float d, bool loop, float offset) const {
++        if (!(d > .05f) || prev == now) return false;
++        for (float x : times) {
++            float t = loop ? wrap(x + offset, d) : std::clamp(x + offset, 0.f, d);
++            if (now < prev ? (loop && (t > prev || t <= now)) : (t > prev && t <= now)) return true;
++        }
++        return false;
++    }
++};
++// Approximate closest approach from paired pelvis positions in common clip space.
++// Smooth high-frequency jitter and require measurable motion on both sides.
++inline void valleys(Track& out, const std::vector<float>& dist, float d, bool loop) {
++    int n = int(dist.size());
++    if (n < 12 || !(d > .1f)) return;
++    auto at = [&](int i) { return dist[loop ? (i % n + n) % n : std::clamp(i, 0, n - 1)]; };
++    auto smooth = [&](int i) { return (at(i - 1) + 2 * at(i) + at(i + 1)) * .25f; };
++    int span = std::clamp(int(.24f * n / d), 2, n / 2);
++    for (int i = 0; i < n; ++i) {
++        float v = smooth(i);
++        if (!(v < smooth(i - 1) && v <= smooth(i + 1))) continue;
++        float l = v, r = v;
++        for (int k = 1; k <= span; ++k) {
++            l = std::max(l, smooth(i - k));
++            r = std::max(r, smooth(i + k));
++        }
++        if (std::min(l, r) - v > .014f) out.add(d * i / n, d, loop);
++    }
++}
++} // namespace ostim::impact
+diff --git a/src/ostim_thread.h b/src/ostim_thread.h
+index 678e643..b4776fa 100644
+--- a/src/ostim_thread.h
++++ b/src/ostim_thread.h
+@@ -16,6 +16,8 @@
+ #include <vector>
+ 
+ #include "config.h"
++#include "oanim.h"
++#include "impact_sync.h"
+ #include "i18n.h"
+ #include "natives.h"
+ #include "ostim_alignment.h"
+@@ -49,6 +51,8 @@ struct ActorFloorDef {
+ struct ThreadActorState;
+ 
+ struct ThreadCallbacks {
++    std::function<std::shared_ptr<const OAnimClip>(const std::string&)> impactClip;
++    std::function<float(Ped)> impactClock;
+     std::function<void(int actorSlot, Ped ped, const std::string& animStem,
+                        float phaseSec, float speed, bool looping, bool crossfade)> onPlayAnim;
+     std::function<void(Ped ped)>                                                   onReleaseAnim;
+@@ -383,6 +387,10 @@ public:
+         autoModePulloutThreshold_    = std::clamp(cfg.autoModePulloutThreshold, 50.0f, 98.0f);
+         moanIntervalScale_           = std::clamp(cfg.moanIntervalScale, 0.3f, 3.0f);
+         enableStrokeFoley_           = cfg.enableStrokeFoley;
++        restrictImpacts_ = cfg.impactIntercourseOnly;
++        syncEnabled_ = cfg.impactSync;
++        thrustGap_ = std::isfinite(cfg.thrustMinGapMs) ? std::clamp(cfg.thrustMinGapMs, 0.f, 350.f) * .001f : .16f;
++        impactOffset_ = std::isfinite(cfg.impactOffsetMs) ? cfg.impactOffsetMs * .001f : 0.f;
+     }
+ 
+     bool setActorVoiceVolume(int slotIndex, float vol) {
+@@ -485,6 +493,7 @@ public:
+ 
+         active_              = true;
+         sceneElapsedSec_     = 0.0f;
++        lastThrust_ = -1.f;
+         resetRolePermutations();
+         autoMode_            = false;
+         autoStage_           = AutoModeStage::None;
+@@ -679,6 +688,7 @@ public:
+             a.animPhaseSec = actorNext;
+         }
+ 
++        tickImpact(playSpeed);
+         // 4. Transition queue & Automatic Next stage progression
+         const float nodeDur = std::max(0.15f, sceneDurationSec_);
+         if (currentNode_->isTransition) {
+@@ -2410,7 +2420,75 @@ private:
+         }
+     }
+ 
++    // Check each stage, including when a pack reuses a parent name.
++    bool restrictImpacts_ = true, stageAllowsHits_ = false;
++    bool allowImpactStage() const {
++        if (!currentNode_ || !graph_) return false;
++        const auto& n = *currentNode_;
++        if (n.isTransition || n.isIdle() || n.actorCount() < 2) return false;
++        auto flat = [](const std::string& raw) {
++            std::string out;
++            for (char c : strutil::toLower(raw))
++                if (c >= 'a' && c <= 'z') out += c;
++            return out;
++        };
++        auto explicitAct = [](const std::string& t) {
++            return t == "intercourse" || t == "vaginalsex" || t == "analsex" || t == "vaginalpenetration" ||
++                   t == "analpenetration" || t == "piv" || t == "pia" || t == "penilepenetration";
++        };
++        auto quiet = [](const std::string& t) {
++            for (auto k : {"foreplay", "kiss",     "fondl",   "cuddl",    "hug",        "embrac",    "massage",
++                           "caress",   "teas",     "grind",   "rubbi",    "tribbing",   "petting",   "touching",
++                           "handjob",  "finger",   "fist",    "footjob",  "thighjob",   "boobjob",   "titjob",
++                           "masturb",  "oral",     "blowjob", "fellatio", "licking",    "cunniling", "sucking",
++                           "rimjob",   "spank",    "slap",    "undress",  "intro",      "outro",     "aftercare",
++                           "idle",     "lapdance", "makeout", "holding",  "nonpenetrat"})
++                if (t.find(k) != std::string::npos) return true;
++            return false;
++        };
++        bool confirmed = false, soft = false, tagged = false;
++        for (const auto& a : n.actions) {
++            auto id = flat(a.type);
++            confirmed |= explicitAct(id);
++            soft |= quiet(id);
++            if (auto def = graph_->findAction(a.type)) {
++                id = flat(def->id);
++                confirmed |= explicitAct(id);
++                soft |= quiet(id);
++                for (const auto& t : def->tags) {
++                    auto tag = flat(t);
++                    tagged |= explicitAct(tag);
++                    soft |= quiet(tag);
++                }
++            }
++        }
++        for (const auto& t : n.tags) {
++            auto tag = flat(t);
++            if (tag == "foreplay" || tag == "intro" || tag == "aftercare" || tag == "nonpenetrative") return false;
++            soft |= quiet(tag);
++            tagged |= explicitAct(tag) || tag == "anal" || tag == "vaginal" || tag == "penetration";
++        }
++        const auto label = flat(n.id) + " " + flat(n.rawName) + " " + flat(n.displayName);
++        if (label.find("foreplay") != std::string::npos) return false;
++        if (confirmed) return true; // e.g. kissing during an actual intercourse stage
++        if (soft || quiet(label)) return false;
++        if (tagged) return true;
++        for (auto k : {"intercourse", "vaginal", "analsex", "cowgirl", "doggystyle", "missionary", "pronebone"})
++            if (label.find(k) != std::string::npos) return true;
++        return false; // generic peaks or a reused sound alone are insufficient
++    }
++    // Apply the gap to actual dispatches, after speed scaling and across node changes.
++    float thrustGap_ = .16f, lastThrust_ = -1.f;
++    void stageSound(const std::string& cat, Vector3 pos, bool female) {
++        if (restrictImpacts_ && !stageAllowsHits_ && (cat == "thrust" || cat == "spank" || cat == "slap")) return;
++        if (syncEnabled_ && cat == "thrust") {
++            if (sceneElapsedSec_ - lastThrust_ + 1e-5f < thrustGap_) return;
++            lastThrust_ = sceneElapsedSec_;
++        }
++        if (cb_.onPlaySound) cb_.onPlaySound(cat, pos, female);
++    }
+     void recomputeActorRolesFromNode() {
++        stageAllowsHits_ = allowImpactStage();
+         activeSoundKind_ = "none";
+         for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+             ThreadActorState& a = actors_[static_cast<size_t>(i)];
+@@ -2766,6 +2844,119 @@ private:
+         }
+     }
+ 
++    bool havePoseClock_ = false;
++    bool syncEnabled_ = true, syncActive_ = false, impactLoop_ = true;
++    float impactOffset_ = 0, impactDur_ = 0, impactPrev_ = -.001f;
++    impact::Track thrust_, slap_;
++    static std::string impactKind(const std::string& raw) {
++        std::string s = strutil::trim(raw);
++        if (s.rfind("OStimEvent.", 0) != 0) return "";
++        s = strutil::toLower(s.substr(11));
++        s = s.substr(0, s.find(','));
++        if (s.find("spank") != std::string::npos || s.find("slap") != std::string::npos) return "spank";
++        return strutil::trim(s) == "thrust" ? "thrust" : "";
++    }
++    void buildImpactTrack() {
++        havePoseClock_ = false;
++        syncActive_ = false;
++        impactPrev_ = -.001f;
++        thrust_.times.clear();
++        slap_.times.clear();
++        if (restrictImpacts_ && !stageAllowsHits_) {
++            return;
++        }
++        if (!syncEnabled_ || !cb_.impactClip || !cb_.impactClock || actors_.empty()) return;
++        auto first = cb_.impactClip(actors_[0].animStem);
++        if (!first || !first->valid()) return;
++        float d = first->duration();
++        if (!(d > .05f && d <= 600.f)) return;
++        impactDur_ = d;
++        impactLoop_ = actors_[0].clipLooping;
++        impact::Track peaks;
++        for (const auto& a : actors_) {
++            auto read = [&](const auto& anns) {
++                for (const auto& ev : anns) {
++                    auto kind = impactKind(ev.text);
++                    if (kind == "spank")
++                        slap_.add(ev.time, d, impactLoop_);
++                    else if (kind == "thrust")
++                        thrust_.add(ev.time, d, impactLoop_);
++                    else if (strutil::trim(ev.text) == "OStimPeak")
++                        peaks.add(ev.time, d, impactLoop_);
++                }
++            };
++            if (auto meta = graph_->findAnimMeta(a.animStem)) read(meta->annotations);
++            if (auto clip = cb_.impactClip(a.animStem)) read(clip->annotations);
++        }
++        bool thrust = activeSoundKind_ == "thrust", slap = activeSoundKind_ == "spank";
++        if (!thrust && !slap && thrust_.times.empty() && slap_.times.empty()) return;
++        auto& main = thrust ? thrust_ : slap_;
++        const char* source = "event";
++        if ((thrust || slap) && main.times.empty() && !peaks.times.empty()) {
++            main = peaks;
++            source = "peak";
++        }
++        if (thrust && main.times.empty() && actors_.size() == 2 && !currentNode_->isTransition) {
++            auto second = cb_.impactClip(actors_[1].animStem);
++            if (second && second->valid() && std::fabs(second->duration() - d) < .04f) {
++                int n = std::clamp(int(std::ceil(d * 60)), 24, 1800);
++                std::vector<float> dist(n);
++                ContactPose x{}, y{};
++                for (int i = 0; i < n; i++) {
++                    float t = d * i / n;
++                    first->sampleContact(t, x, impactLoop_);
++                    second->sampleContact(t, y, actors_[1].clipLooping);
++                    float sum = 0;
++                    for (int k = 0; k < 3; k++) {
++                        float delta = x.rootPos[k] - y.rootPos[k];
++                        sum += delta * delta;
++                    }
++                    dist[i] = std::sqrt(sum);
++                }
++                impact::valleys(main, dist, d, impactLoop_);
++                source = "motion";
++            }
++        }
++        if ((thrust || slap) && main.times.empty() && !currentNode_->isTransition) {
++            int count = std::clamp(int(std::round(d * std::clamp(currentDisplaySpeed(), .45f, 4.f) /
++                                                  std::max(.1f, currentPlaybackSpeed()))),
++                                   1, 256);
++            for (int i = 0; i < count; ++i) main.add((i + .5f) * d / count, d, impactLoop_);
++            source = "estimated";
++        }
++        syncActive_ = true;
++        char buf[160];
++        std::snprintf(buf, sizeof(buf), "[ImpactSync] %s thrust=%d slap=%d offset=%.0fms", source,
++                      int(thrust_.times.size()), int(slap_.times.size()), impactOffset_ * 1000);
++        logLine(buf);
++    }
++    void tickImpact(float speed) {
++        if (!syncActive_ || !cb_.impactClock || actors_.empty() || !cb_.onPlaySound) return;
++        auto& a = actors_[0];
++        float now = cb_.impactClock(a.ped);
++        // Never splice the simulation clock into an established skeleton clock.
++        // A momentary unavailable or backwards reading used to look like a full loop.
++        const bool live = now >= 0 && now <= impactDur_ + .001f;
++        if (live)
++            havePoseClock_ = true;
++        else if (havePoseClock_)
++            return;
++        else
++            now = a.animPhaseSec;
++        if (now < impactPrev_ && (!impactLoop_ || impactPrev_ - now < impactDur_ * .5f)) {
++            if (impactPrev_ - now > .06f) impactPrev_ = now;
++            return;
++        }
++        auto fire = [&](const impact::Track& track, const char* name) {
++            if (enableStrokeFoley_ &&
++                track.crossed(impactPrev_, now, impactDur_, impactLoop_, impactOffset_ * speed))
++                stageSound(name, nat::getEntityCoords(a.ped), a.isFemale);
++        };
++        fire(thrust_, "thrust");
++        fire(slap_, "spank");
++        impactPrev_ = now;
++    }
++
+     void startAnimationsForCurrentSpeed(bool crossfade) {
+         if (!currentNode_ || !graph_) return;
+ 
+@@ -2794,6 +2985,7 @@ private:
+             }
+         }
+         sceneDurationSec_ = std::max(0.15f, maxDur);
++        buildImpactTrack();
+     }
+ 
+     void enterNode(const SceneNode* node, bool crossfade) {
+@@ -2936,10 +3128,12 @@ private:
+             triggerClimax(actorSlot);
+             return;
+         }
++        if (syncActive_ && !impactKind(text).empty()) return;
+         if (text == "OStimPeak") {
++            if (syncActive_ && (activeSoundKind_ == "thrust" || activeSoundKind_ == "spank")) return;
+             peakAnnCooldown_ = 0.8f;
+             if (enableStrokeFoley_ && cb_.onPlaySound && activeSoundKind_ != "none") {
+-                cb_.onPlaySound(activeSoundKind_, nat::getEntityCoords(a.ped), a.isFemale);
++                stageSound(activeSoundKind_, nat::getEntityCoords(a.ped), a.isFemale);
+             }
+             return;
+         }
+@@ -3034,13 +3228,14 @@ private:
+                 if (evName.find("spank") != std::string::npos || evName.find("slap") != std::string::npos) {
+                     cat = "spank";
+                 }
+-                cb_.onPlaySound(cat, nat::getEntityCoords(a.ped), a.isFemale);
++                stageSound(cat, nat::getEntityCoords(a.ped), a.isFemale);
+             }
+             return;
+         }
+     }
+ 
+     void updateStrokeFoley(float dtSec, float /*prevPhase*/) {
++        if (syncActive_ && (activeSoundKind_ == "thrust" || activeSoundKind_ == "spank")) return;
+         if (!enableStrokeFoley_ || !cb_.onPlaySound || activeSoundKind_ == "none" || peakAnnCooldown_ > 0.0f) return;
+         const float strokesPerSec = std::clamp(currentDisplaySpeed() * 0.95f, 0.45f, 4.0f);
+         const float interval      = 1.0f / strokesPerSec;
+@@ -3049,7 +3244,7 @@ private:
+             strokeFoleyAccum_ -= interval;
+             const Vector3 pos = !actors_.empty() ? nat::getEntityCoords(actors_[0].ped) : anchorPos_;
+             const bool isFem  = !actors_.empty() ? actors_[0].isFemale : true;
+-            cb_.onPlaySound(activeSoundKind_, pos, isFem);
++            stageSound(activeSoundKind_, pos, isFem);
+         }
+     }
+ 
+diff --git a/src/skeleton_engine.h b/src/skeleton_engine.h
+index c393030..0925b4f 100644
+--- a/src/skeleton_engine.h
++++ b/src/skeleton_engine.h
+@@ -8776,6 +8776,12 @@ public:
+         return false;
+     }
+ 
++    float impactPhase(Ped ped) {
++        const int i = findByPed(ped);
++        if (i < 0 || !slots_[i].pose.active || !slots_[i].pose.clip) return -1.f;
++        return evalActorClipTime(slots_[i].pose, math::qpcSeconds());
++    }
++
+     // Phase-preserving playback speed modulation (used by Climax Slow-Motion time-dilation)
+     void setAllActorsSpeed(float newSpeed) {
+         const float sp = std::clamp(newSpeed, 0.1f, 4.0f);
+diff --git a/tests/test_impact_sync.cpp b/tests/test_impact_sync.cpp
+new file mode 100644
+index 0000000..a81df83
+--- /dev/null
++++ b/tests/test_impact_sync.cpp
+@@ -0,0 +1,184 @@
++// Run this test with an empty temporary folder as its only argument.
++#define main upstream_main
++#include "test_external_api.cpp"
++#undef main
++int main(int argc, char** argv) {
++    assert(argc == 2);
++    auto dir = std::filesystem::path(argv[1]);
++    auto sc = dir / "data" / "scenes";
++    std::filesystem::create_directories(sc);
++    std::filesystem::create_directories(dir / "data" / "actions");
++    std::ofstream(dir / "data" / "actions" / "impact.json") << R"({"tags":["intercourse"]})";
++    scene(sc, "Demo", 2, R"(,"actions":[{"type":"impact"}],"navigations":[{"destination":"Prelude","description":"Next"}])");
++    scene(sc, "Prelude", 2, R"(,"tags":["foreplay"],"actions":[{"type":"impact"}])");
++    scene(sc, "Hug", 2, R"(,"actions":[{"type":"kissing"}])");
++    scene(sc, "Warmup", 2, R"(,"actions":[{"type":"grinding"}])");
++    scene(sc, "Idle", 2, R"(,"tags":["idle"],"actions":[{"type":"impact"}])");
++    scene(sc, "Mystery", 2, "");
++    scene(sc, "Combo", 2, R"(,"actions":[{"type":"vaginalsex"},{"type":"kissing"}])");
++    std::ofstream(dir / "data" / "actions" / "grinding.json") << R"({"tags":["grinding"]})";
++    W[1].player = true;
++    W[2].pos = {1, 0, 0};
++    assert(g_graph.load(dir.string()));
++    auto node = g_graph.findNode("demo");
++    assert(node);
++    auto x = std::make_shared<OAnimClip>();
++    auto y = std::make_shared<OAnimClip>();
++    for (auto clip : {x, y}) {
++        clip->header.numFrames = 60;
++        clip->header.duration = 1;
++        clip->header.fps = 60;
++        clip->rootPos.resize(180);
++        clip->rootRotDelta.resize(240);
++        for (int i = 0; i < 60; ++i) clip->rootRotDelta[4 * i + 3] = 1;
++        assert(clip->valid());
++    }
++    for (int i = 0; i < 60; ++i) x->rootPos[i * 3] = .25f + .08f * std::cos(i * 4.f * 3.14159265f / 60);
++    float phase = 0;
++    ThreadCallbacks cb;
++    auto lead = g_graph.animFileFor(*node, 0, 0);
++    cb.impactClip = [&](const std::string& id) { return id == lead ? x : y; };
++    cb.impactClock = [&](Ped) { return phase; };
++    int hits = 0, slaps = 0;
++    cb.onPlaySound = [&](const std::string& kind, Vector3, bool) {
++        hits += kind == "thrust";
++        slaps += kind == "spank";
++    };
++    auto start = [&]() {
++        hits = slaps = 0;
++        phase = 0;
++        assert(g_thread.start({P(1), P(2)}, nullptr, node, g_graph, g_alignDB, cb));
++    };
++    auto tick = [&](float p) {
++        phase = p;
++        g_thread.tick(.016f);
++    };
++    start();
++    tick(.22f);
++    assert(!hits);
++    tick(.27f);
++    assert(hits == 1);
++    for (int i = 0; i < 30; i++) tick(.27f + .51f * (i + 1) / 30);
++    assert(hits == 2);
++    g_thread.stop();
++    x->annotations = {{.41f, "OStimPeak"}, {.7f, "OStimEvent.slap"}};
++    y->annotations = {{.41f, "OStimPeak"}, {.705f, "OStimEvent.spank"}};
++    start();
++    tick(.38f);
++    assert(!hits);
++    tick(.43f);
++    assert(hits == 1);
++    tick(.72f);
++    assert(slaps == 1);
++    for (int i = 0; i < 150; i++) tick(.72f);
++    assert(hits == 1 && slaps == 1);
++    tick(.05f);
++    tick(.45f);
++    assert(hits == 2);
++    g_thread.stop();
++    start();
++    for (auto id : {"prelude", "hug", "warmup", "idle", "mystery"}) {
++        assert(g_thread.changeNode(g_graph.findNode(id)));
++        hits = slaps = 0;
++        for (int i = 0; i < 200; ++i) tick(float(i % 50) / 50);
++        assert(!hits && !slaps);
++    }
++    assert(g_thread.changeNode(g_graph.findNode("combo")));
++    tick(.72f);
++    assert(slaps == 1);
++    hits = slaps = 0;
++    assert(g_thread.changeNode(node));
++    tick(.45f);
++    tick(.72f);
++    assert(hits == 1 && slaps == 1);
++    g_thread.stop();
++    OStimConfig cfg;
++    x->annotations = {{.10f, "OStimPeak"}, {.38f, "OStimPeak"}, {.9f, "OStimPeak"}};
++    y->annotations = {{.20f, "OStimPeak"}};
++    start();
++    for (int loop = 0; loop < 10; loop++) {
++        for (int frame = 0; frame < 100; frame++) {
++            phase = frame * .01f;
++            g_thread.tick(.01f);
++        }
++        assert(hits == 3 * (loop + 1));
++    }
++    g_thread.stop();
++    cfg.thrustMinGapMs = 0;
++    g_thread.applyConfig(cfg);
++    start();
++    tick(.11f);
++    tick(.21f);
++    assert(hits == 2);
++    tick(.20f);
++    tick(.21f);
++    assert(hits == 2);
++    tick(-1.f);
++    tick(.22f);
++    assert(hits == 2);
++    g_thread.stop();
++    cfg.thrustMinGapMs = 160;
++    g_thread.applyConfig(cfg);
++    x->annotations = {{.05f, "OStimPeak"}, {.36f, "OStimPeak"}, {.94f, "OStimPeak"}};
++    y->annotations.clear();
++    start();
++    for (int frame = 0; frame < 110; frame++) {
++        phase = (frame % 100) * .01f;
++        g_thread.tick(.01f);
++    }
++    assert(hits == 3);
++    g_thread.stop();
++    std::cout << "Delayed duplicate, ten loops, seam, clock jitter, clock loss and gap override passed\n";
++    x->annotations = {{.41f, "OStimPeak"}, {.7f, "OStimEvent.slap"}};
++    y->annotations = {{.41f, "OStimPeak"}, {.705f, "OStimEvent.spank"}};
++    cfg.impactIntercourseOnly = false;
++    g_thread.applyConfig(cfg);
++    start();
++    assert(g_thread.changeNode(g_graph.findNode("prelude")));
++    tick(.45f);
++    tick(.72f);
++    assert(hits == 1 && slaps == 1);
++    g_thread.stop();
++    cfg.impactIntercourseOnly = true;
++    cfg.impactSync = false;
++    g_thread.applyConfig(cfg);
++    start();
++    assert(g_thread.changeNode(g_graph.findNode("warmup")));
++    for (int i = 0; i < 200; ++i) tick(float(i % 50) / 50);
++    assert(hits == 0 && slaps == 0);
++    g_thread.stop();
++    std::cout << "Foreplay, idle, unknown, mixed, stage changes, opt-out and fallback passed\n";
++    impact::Track tr;
++    tr.add(.98f, 1, true);
++    tr.add(.01f, 1, true);
++    assert(tr.times.size() == 1);
++    assert(tr.crossed(.99f, .05f, 1, true, .05f));
++    assert(tr.crossed(.81f, .9f, 1, true, -.1f));
++    assert(!tr.crossed(.81f, .9f, 1, true, .1f));
++    std::cout << "Motion, peaks, slaps, duplicate markers, frozen clock, loop and offset checks passed\n";
++
++    // Automatic Next must retire the previous stage's impact track.
++    cfg.impactSync = true;
++    cfg.autoNextStage = true;
++    cfg.autoNextLoops = 1;
++    g_thread.applyConfig(cfg);
++    start();
++    for (int i = 0; i < 240 && g_thread.currentNode() == node; ++i) tick(float(i % 60) / 60);
++    assert(hits > 0 && g_thread.currentNode() == g_graph.findNode("prelude"));
++    hits = slaps = 0;
++    for (int i = 0; i < 120; ++i) tick(float(i % 60) / 60);
++    assert(!hits && !slaps);
++    g_thread.stop();
++    cfg.autoNextStage = false;
++    std::cout << "Automatic Next stage filter passed\n";
++
++    // Without a clip provider, stock scheduling remains available.
++    cfg.impactSync = true;
++    g_thread.applyConfig(cfg);
++    cb.impactClip = {};
++    start();
++    for (int i = 0; i < 180; ++i) tick(float(i % 60) / 60);
++    assert(hits > 0);
++    g_thread.stop();
++    std::cout << "Missing clip fallback passed\n";
++}
